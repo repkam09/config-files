@@ -65,14 +65,6 @@ localhost {
 		}
 	}
 
-	@search host search.repkam09.dev
-	handle @search {
-		reverse_proxy {
-			to 100.65.251.100:16006
-			transport http
-		}
-	}
-
 	@internal host status-internal.repkam09.dev
 	handle @internal {
 		reverse_proxy {
@@ -85,30 +77,6 @@ localhost {
 	handle @external {
 		reverse_proxy {
 			to 100.120.225.70:3001
-			transport http
-		}
-	}
-
-	@chatgpt host gpt.repkam09.dev
-	handle @chatgpt {
-		reverse_proxy {
-			to 100.65.251.100:16008
-			transport http
-		}
-	}
-
-	@docker host docker.repkam09.dev
-	handle @docker {
-		reverse_proxy {
-			to 100.82.225.5:16007
-			transport http
-		}
-	}
-
-	@temporal host temporal.repkam09.dev
-	handle @temporal {
-		reverse_proxy {
-			to 100.65.251.100:8233
 			transport http
 		}
 	}
@@ -133,14 +101,6 @@ localhost {
 	handle @tesseract {
 		reverse_proxy {
 			to 100.82.225.5:5000
-			transport http
-		}
-	}
-
-	@paseo host paseo.repkam09.dev
-	handle @paseo {
-		reverse_proxy {
-			to 100.109.46.40:6767
 			transport http
 		}
 	}

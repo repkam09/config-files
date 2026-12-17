@@ -160,7 +160,7 @@
         msg: |
           Host: {{ inventory_hostname }}
           WARNING: SSH MaxAuthTries is {{ ssh_max_auth_tries }} (recommend <= 4). Lower it in sshd config.
-      when: ssh_config_readable and ssh_max_auth_tries > 4
+      when: ssh_config_readable and (ssh_max_auth_tries | int) > 4
 
     - name: note ssh access not restricted to specific users
       ansible.builtin.debug:

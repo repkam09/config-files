@@ -1,0 +1,471 @@
+---
+# Post-quantum crypto readiness audit (read-only).
+#
+# Threat model: "harvest now, decrypt later". Traffic recorded today can be
+# decrypted once a large quantum computer exists, so the urgent fix is the
+# KEY EXCHANGE (SSH kex, TLS key share, VPN handshake). Signatures (host keys,
+# user keys, TLS certificates) only matter once such a computer exists AND is
+# used for a live attack, and no PQ signatures are deployable in OpenSSH or
+# public TLS yet. They are inventoried here for weak classical keys only.
+#
+# PQ key exchange names:
+#   SSH: mlkem768x25519-sha256 (OpenSSH 9.9+, default in 10.0+)
+#        sntrup761x25519-sha512[@openssh.com] (OpenSSH 8.5+, default in 9.0+)
+#   TLS: X25519MLKEM768 (OpenSSL 3.5+, Go 1.24+, current browsers)
+- name: post-quantum crypto audit
+  hosts: servers
+  become: true
+  become_method: sudo
+  gather_facts: false
+
+  vars:
+    pq_kex_pattern: '^(mlkem|sntrup)'
+    pq_weak_kex:
+      - diffie-hellman-group1-sha1
+      - diffie-hellman-group14-sha1
+      - diffie-hellman-group-exchange-sha1
+    pq_probe_timeout: 4
+
+  tasks:
+    # ------------------------------------------------------------------ SSH
+    - name: openssh version
+      ansible.builtin.command: ssh -V
+      register: openssh_version
+      changed_when: false
+      check_mode: false
+
+    - name: kex algorithms supported by this openssh build
+      ansible.builtin.command: ssh -Q kex
+      register: ssh_supported_kex
+      changed_when: false
+      check_mode: false
+
+    - name: capture effective sshd configuration
+      ansible.builtin.command: /usr/sbin/sshd -T
+      register: sshd_effective_config
+      changed_when: false
+      check_mode: false
+      failed_when: false
+
+    - name: capture effective ssh client configuration (as {{ ansible_user }})
+      ansible.builtin.command: ssh -G localhost
+      register: ssh_client_config
+      become: false
+      changed_when: false
+      check_mode: false
+      failed_when: false
+
+    - name: fingerprint ssh host keys
+      ansible.builtin.shell: |
+        for f in /etc/ssh/ssh_host_*_key.pub; do
+          [ -f "$f" ] && ssh-keygen -lf "$f"
+        done
+      args:
+        executable: /bin/bash
+      register: ssh_host_keys
+      changed_when: false
+      check_mode: false
+
+    - name: fingerprint authorized_keys for all users
+      ansible.builtin.shell: |
+        getent passwd | cut -d: -f6 | sort -u | while read -r home; do
+          f="$home/.ssh/authorized_keys"
+          [ -f "$f" ] || continue
+          ssh-keygen -lf "$f" 2>/dev/null | sed "s|^|$f: |"
+        done
+      args:
+        executable: /bin/bash
+      register: ssh_authorized_keys
+      changed_when: false
+      check_mode: false
+
+    - name: negotiate a real ssh session from the control node and record the kex used
+      ansible.builtin.shell: |
+        ssh -v -o BatchMode=yes -o ConnectTimeout=5 \
+            -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            -i {{ ansible_ssh_private_key_file }} -p {{ ansible_port | default(22) }} \
+            {{ ansible_user }}@{{ ansible_host }} true 2>&1 \
+          | sed -n 's/^debug1: kex: algorithm: //p' | head -1
+      args:
+        executable: /bin/bash
+      register: ssh_negotiated_kex
+      delegate_to: localhost
+      become: false
+      changed_when: false
+      check_mode: false
+
+    - name: determine ssh pq facts
+      ansible.builtin.set_fact:
+        openssh_version_str: "{{ (openssh_version.stderr ~ openssh_version.stdout) | trim }}"
+        ssh_pq_supported: "{{ ssh_supported_kex.stdout_lines | select('match', pq_kex_pattern) | list }}"
+        sshd_kex: >-
+          {{
+            (
+              sshd_effective_config.stdout_lines | default([])
+              | select('match', '^kexalgorithms ') | list | first | default('kexalgorithms ')
+            ).split(' ', 1) | last | split(',') | reject('equalto', '') | list
+          }}
+        ssh_client_kex: >-
+          {{
+            (
+              ssh_client_config.stdout_lines | default([])
+              | select('match', '^kexalgorithms ') | list | first | default('kexalgorithms ')
+            ).split(' ', 1) | last | split(',') | reject('equalto', '') | list
+          }}
+        ssh_kex_used: "{{ ssh_negotiated_kex.stdout | trim }}"
+        sshd_config_readable: "{{ sshd_effective_config.rc == 0 }}"
+        ssh_weak_host_keys: >-
+          {{
+            ssh_host_keys.stdout_lines
+            | select('search', '\((DSA|RSA1)\)$|^(1024|2048) .*\(RSA\)$')
+            | list
+          }}
+        ssh_weak_user_keys: >-
+          {{
+            ssh_authorized_keys.stdout_lines
+            | select('search', '\((DSA|RSA1)\)$|: (1024|2048) .*\(RSA\)$')
+            | list
+          }}
+
+    - name: determine ssh pq status
+      ansible.builtin.set_fact:
+        sshd_pq_kex: "{{ sshd_kex | select('match', pq_kex_pattern) | list }}"
+        sshd_classical_kex: "{{ sshd_kex | reject('match', pq_kex_pattern) | list }}"
+        sshd_weak_kex: "{{ sshd_kex | select('in', pq_weak_kex) | list }}"
+        ssh_client_pq_first: "{{ (ssh_client_kex | first | default('')) is match(pq_kex_pattern) }}"
+        ssh_session_pq: "{{ ssh_kex_used is match(pq_kex_pattern) }}"
+
+    - name: print ssh pq report
+      ansible.builtin.debug:
+        msg: |
+          Host: {{ inventory_hostname }}
+          {{ openssh_version_str }}
+          PQ kex supported by build:  {{ ssh_pq_supported | join(', ') | default('(none)', true) }}
+          sshd PQ kex offered:        {{ sshd_pq_kex | join(', ') | default('(none)', true) }}
+          sshd classical kex offered: {{ sshd_classical_kex | join(', ') | default('(none)', true) }}
+          ssh client prefers PQ:      {{ ssh_client_pq_first }} ({{ ssh_client_kex | first | default('unknown') }})
+          Kex negotiated from control node: {{ ssh_kex_used | default('(connection failed)', true) }}
+          Host keys:
+          {% for l in ssh_host_keys.stdout_lines %}
+            {{ l }}
+          {% endfor %}
+          Authorized keys:
+          {% for l in ssh_authorized_keys.stdout_lines %}
+            {{ l }}
+          {% else %}
+            (none)
+          {% endfor %}
+
+    - name: flag openssh build with no pq kex
+      ansible.builtin.debug:
+        msg: |
+          Host: {{ inventory_hostname }}
+          WARNING: This OpenSSH build supports NO post-quantum key exchange. Every SSH session to and from
+          this host is exposed to harvest-now-decrypt-later. Upgrade the OS (Ubuntu 22.04+ has sntrup761,
+          25.04+/26.04 has mlkem768).
+      when: ssh_pq_supported | length == 0
+
+    - name: flag sshd not offering pq kex
+      ansible.builtin.debug:
+        msg: |
+          Host: {{ inventory_hostname }}
+          WARNING: The OpenSSH build supports PQ kex but sshd does not offer it. Something in
+          /etc/ssh/sshd_config or /etc/ssh/sshd_config.d/*.conf overrides KexAlgorithms. Run pq-ssh-harden.sh.
+      when: sshd_config_readable and ssh_pq_supported | length > 0 and sshd_pq_kex | length == 0
+
+    - name: warn if sshd configuration could not be read
+      ansible.builtin.debug:
+        msg: |
+          Host: {{ inventory_hostname }}
+          WARNING: Could not read effective sshd configuration ('sshd -T' rc={{ sshd_effective_config.rc }}).
+          Unable to verify which kex algorithms sshd offers on this host.
+      when: not sshd_config_readable
+
+    - name: flag ssh session from control node was not pq
+      ansible.builtin.debug:
+        msg: |
+          Host: {{ inventory_hostname }}
+          WARNING: The SSH session from the control node negotiated '{{ ssh_kex_used }}', which is NOT post-quantum.
+      when: ssh_kex_used | length > 0 and not ssh_session_pq
+
+    - name: confirm ssh session from control node was pq
+      ansible.builtin.debug:
+        msg: |
+          Host: {{ inventory_hostname }}
+          OK: SSH from the control node negotiated post-quantum kex ({{ ssh_kex_used }}).
+      when: ssh_session_pq
+
+    - name: note sshd still accepts classical kex
+      ansible.builtin.debug:
+        msg: |
+          Host: {{ inventory_hostname }}
+          NOTE: sshd still accepts classical-only kex ({{ sshd_classical_kex | join(', ') }}).
+          An old client (or a downgrade-capable attacker on the path) can still get a non-PQ session.
+          Once all your clients support PQ kex, run pq-ssh-harden.sh with -e pq_ssh_strict=true.
+      when: sshd_pq_kex | length > 0 and sshd_classical_kex | length > 0
+
+    - name: flag sshd offering broken sha1 kex
+      ansible.builtin.debug:
+        msg: |
+          Host: {{ inventory_hostname }}
+          WARNING: sshd offers SHA-1 kex ({{ sshd_weak_kex | join(', ') }}). These are weak even classically.
+      when: sshd_weak_kex | length > 0
+
+    - name: flag ssh client on host not preferring pq kex
+      ansible.builtin.debug:
+        msg: |
+          Host: {{ inventory_hostname }}
+          WARNING: Outbound ssh from this host (git pulls, backups, rsync) does not prefer PQ kex
+          (first kex: {{ ssh_client_kex | first | default('unknown') }}). Check ~/.ssh/config and /etc/ssh/ssh_config.d/.
+      when: ssh_pq_supported | length > 0 and not ssh_client_pq_first
+
+    - name: flag weak ssh host keys
+      ansible.builtin.debug:
+        msg: |
+          Host: {{ inventory_hostname }}
+          WARNING: Weak SSH host keys (DSA or RSA <= 2048). Remove them and their HostKey lines:
+          {% for l in ssh_weak_host_keys %}
+            {{ l }}
+          {% endfor %}
+      when: ssh_weak_host_keys | length > 0
+
+    - name: flag weak authorized keys
+      ansible.builtin.debug:
+        msg: |
+          Host: {{ inventory_hostname }}
+          WARNING: Weak keys in authorized_keys (DSA or RSA <= 2048). Replace with ed25519 (see rotate-ssh-key.yml):
+          {% for l in ssh_weak_user_keys %}
+            {{ l }}
+          {% endfor %}
+      when: ssh_weak_user_keys | length > 0
+
+    # ------------------------------------------------------------------ TLS
+    - name: openssl version
+      ansible.builtin.command: openssl version
+      register: openssl_version
+      changed_when: false
+      check_mode: false
+      failed_when: false
+
+    - name: check openssl for ml-kem support
+      ansible.builtin.shell: openssl list -kem-algorithms 2>/dev/null | grep -q X25519MLKEM768
+      register: openssl_mlkem
+      changed_when: false
+      check_mode: false
+      failed_when: false
+
+    # Handshake against every listening TCP socket (including docker-published
+    # ports) and record the key-exchange group the server picks. Non-TLS ports
+    # simply fail the handshake and are dropped.
+    - name: probe local tls listeners for negotiated key exchange group
+      ansible.builtin.shell: |
+        groups='X25519:P-256:P-384'
+        {% if openssl_mlkem.rc == 0 %}groups="X25519MLKEM768:$groups"{% endif %}
+
+        probe() {
+          local addr=$1 port=$2 proc=$3 out proto grp
+          out=$(timeout {{ pq_probe_timeout }} openssl s_client -connect "$addr:$port" \
+                  -groups "$groups" -brief </dev/null 2>&1) || true
+          proto=$(sed -n 's/^Protocol version: //p' <<<"$out")
+          [ -n "$proto" ] || return 0
+          grp=$(sed -nE 's/^(Negotiated TLS1.3 group|Peer Temp Key|Server Temp Key): //p' <<<"$out" | head -1)
+          echo "$port|$addr|$proc|$proto|${grp:-unknown}"
+        }
+
+        declare -A seen
+        while read -r local procinfo; do
+          port=${local##*:}
+          addr=${local%:*}
+          addr=${addr%%\%*}
+          case "$addr" in 0.0.0.0|\*) addr=127.0.0.1 ;; "[::]") addr="[::1]" ;; esac
+          [ -n "${seen[$port]}" ] && continue
+          seen[$port]=1
+          proc=$(sed -nE 's/.*users:\(\("([^"]+)".*/\1/p' <<<"$procinfo")
+          probe "$addr" "$port" "${proc:-?}" &
+        done < <(ss -Htlnp | awk '{print $4, $6}')
+        wait
+      args:
+        executable: /bin/bash
+      register: tls_probe
+      changed_when: false
+      check_mode: false
+
+    - name: determine tls pq facts
+      ansible.builtin.set_fact:
+        openssl_has_mlkem: "{{ openssl_mlkem.rc == 0 }}"
+        tls_endpoints: "{{ tls_probe.stdout_lines | sort }}"
+        tls_pq_endpoints: "{{ tls_probe.stdout_lines | select('search', '(?i)mlkem') | sort }}"
+        tls_classical_endpoints: "{{ tls_probe.stdout_lines | reject('search', '(?i)mlkem') | sort }}"
+        tls_legacy_proto_endpoints: "{{ tls_probe.stdout_lines | reject('search', '\\|TLSv1\\.3\\|') | sort }}"
+
+    - name: print tls pq report
+      ansible.builtin.debug:
+        msg: |
+          Host: {{ inventory_hostname }}
+          {{ openssl_version.stdout | default('openssl not installed') }} (X25519MLKEM768 support: {{ openssl_has_mlkem }})
+          TLS listeners (port | addr | process | protocol | key exchange):
+          {% for l in tls_endpoints %}
+            {{ l }}
+          {% else %}
+            (none found)
+          {% endfor %}
+
+    - name: flag openssl without ml-kem
+      ansible.builtin.debug:
+        msg: |
+          Host: {{ inventory_hostname }}
+          WARNING: System OpenSSL has no ML-KEM (needs 3.5+). Anything linked against it (nginx, apache,
+          postfix, curl, python...) cannot do PQ TLS. Results below can only show classical groups, so
+          a service that DOES support PQ (e.g. Caddy/Traefik in Docker) will still look classical here.
+          Fix: upgrade to Ubuntu 26.04, or terminate TLS in a Go-based proxy (Caddy/Traefik, Go 1.24+).
+      when: not openssl_has_mlkem
+
+    - name: flag tls listeners not negotiating pq
+      ansible.builtin.debug:
+        msg: |
+          Host: {{ inventory_hostname }}
+          WARNING: These TLS services did NOT negotiate a PQ hybrid group:
+          {% for l in tls_classical_endpoints %}
+            {{ l }}
+          {% endfor %}
+      when: openssl_has_mlkem and tls_classical_endpoints | length > 0
+
+    - name: flag tls listeners stuck below tls 1.3
+      ansible.builtin.debug:
+        msg: |
+          Host: {{ inventory_hostname }}
+          WARNING: These TLS services negotiated a version below TLS 1.3. PQ hybrid key exchange requires
+          TLS 1.3, so they can never be PQ until upgraded:
+          {% for l in tls_legacy_proto_endpoints %}
+            {{ l }}
+          {% endfor %}
+      when: tls_legacy_proto_endpoints | length > 0
+
+    - name: confirm tls listeners negotiating pq
+      ansible.builtin.debug:
+        msg: |
+          Host: {{ inventory_hostname }}
+          OK: These TLS services negotiated PQ hybrid key exchange:
+          {% for l in tls_pq_endpoints %}
+            {{ l }}
+          {% endfor %}
+      when: tls_pq_endpoints | length > 0
+
+    # ------------------------------------------------------------------ VPN
+    - name: gather installed package facts
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: check wireguard preshared keys
+      ansible.builtin.command: wg show all preshared-keys
+      register: wg_psk
+      changed_when: false
+      check_mode: false
+      failed_when: false
+      when: "'wireguard-tools' in ansible_facts.packages"
+
+    - name: determine vpn facts
+      ansible.builtin.set_fact:
+        tailscale_installed: "{{ 'tailscale' in ansible_facts.packages }}"
+        wg_peers_without_psk: "{{ (wg_psk.stdout_lines | default([])) | select('search', '\\(none\\)$') | list }}"
+
+    - name: note tailscale is not pq
+      ansible.builtin.debug:
+        msg: |
+          Host: {{ inventory_hostname }}
+          NOTE: Tailscale is installed. Its data plane is WireGuard (Noise IK over Curve25519), which is
+          not post-quantum. Traffic inside the tailnet (including the SSH and HTTP running over it) is only
+          as PQ-safe as the protocol running inside the tunnel, so PQ SSH/TLS on top of it still matters.
+      when: tailscale_installed
+
+    - name: flag wireguard peers without preshared key
+      ansible.builtin.debug:
+        msg: |
+          Host: {{ inventory_hostname }}
+          WARNING: WireGuard peers without a PresharedKey. A PSK (distributed out of band) mixes a symmetric
+          secret into the handshake and is WireGuard's official PQ mitigation. 'wg genpsk' per peer pair:
+          {% for l in wg_peers_without_psk %}
+            {{ l }}
+          {% endfor %}
+      when: wg_peers_without_psk | length > 0
+
+    # ------------------------------------------------------------------ summary
+    - name: post-quantum summary
+      ansible.builtin.debug:
+        msg: |
+          Host: {{ inventory_hostname }}
+            SSH build supports PQ kex:  {{ ssh_pq_supported | length > 0 }}
+            sshd offers PQ kex:         {{ (sshd_pq_kex | length > 0) if sshd_config_readable else 'unknown' }}
+            sshd PQ-only (strict):      {{ (sshd_pq_kex | length > 0 and sshd_classical_kex | length == 0) if sshd_config_readable else 'unknown' }}
+            SSH session was PQ:         {{ ssh_session_pq }}
+            OpenSSL has ML-KEM:         {{ openssl_has_mlkem }}
+            TLS services PQ / total:    {{ tls_pq_endpoints | length }} / {{ tls_endpoints | length }}
+            Tailscale (not PQ):         {{ tailscale_installed }}
+            Weak SSH keys present:      {{ (ssh_weak_host_keys + ssh_weak_user_keys) | length > 0 }}
+
+# The per-host probe above connects to 127.0.0.1 without SNI, which Caddy (and
+# most vhost setups) rejects, so public sites are checked here by name from the
+# control node. This is also what real clients see.
+- name: post-quantum tls audit of public hostnames
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    # Hostnames come from the Caddyfiles in this repo (site addresses plus
+    # every `@matcher host ...` line), so new routes are audited automatically.
+    pq_caddyfiles:
+      - ../services/public/Caddyfile   # perlin
+      - ../services/private/Caddyfile  # node
+    # Anything not served by those Caddy instances.
+    pq_tls_extra_hostnames:
+      - repkam09.com
+
+  tasks:
+    - name: collect hostnames from caddyfiles
+      ansible.builtin.set_fact:
+        pq_tls_hostnames: >-
+          {%- set names = [] -%}
+          {%- for f in pq_caddyfiles -%}
+            {%- set cf = lookup('ansible.builtin.file', f) -%}
+            {%- set _ = names.extend(cf | regex_findall('(?m)^([a-z0-9][a-z0-9.-]*\.[a-z]+)\s*\{')) -%}
+            {%- for h in cf | regex_findall('(?m)^\s*@\S+\s+host\s+([^#\n]+)') -%}
+              {%- set _ = names.extend(h.split()) -%}
+            {%- endfor -%}
+          {%- endfor -%}
+          {{ (names + pq_tls_extra_hostnames) | unique | list }}
+
+    - name: handshake with each hostname
+      ansible.builtin.shell: |
+        out=$(timeout 6 openssl s_client -connect {{ item }}:443 -servername {{ item }} \
+                -groups X25519MLKEM768:X25519:P-256:P-384 -brief </dev/null 2>&1) || true
+        proto=$(sed -n 's/^Protocol version: //p' <<<"$out")
+        grp=$(sed -nE 's/^(Negotiated TLS1.3 group|Peer Temp Key|Server Temp Key): //p' <<<"$out" | head -1)
+        echo "{{ item }}|${proto:-handshake failed}|${grp:-unknown}"
+      args:
+        executable: /bin/bash
+      loop: "{{ pq_tls_hostnames }}"
+      register: pq_tls_hostname_probe
+      changed_when: false
+      check_mode: false
+
+    - name: determine hostname results
+      ansible.builtin.set_fact:
+        pq_tls_hostname_results: "{{ pq_tls_hostname_probe.results | map(attribute='stdout') | list }}"
+
+    - name: print public hostname report
+      ansible.builtin.debug:
+        msg: |
+          Public TLS endpoints (hostname | protocol | key exchange):
+          {% for l in pq_tls_hostname_results %}
+            {{ 'OK  ' if l is search('(?i)mlkem') else 'WARN' }} {{ l }}
+          {% endfor %}
+
+    - name: flag public hostnames not negotiating pq
+      ansible.builtin.debug:
+        msg: |
+          WARNING: These public hostnames did NOT negotiate a PQ hybrid group:
+          {% for l in pq_tls_hostname_results | reject('search', '(?i)mlkem') %}
+            {{ l }}
+          {% endfor %}
+      when: pq_tls_hostname_results | reject('search', '(?i)mlkem') | list | length > 0

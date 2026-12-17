@@ -1,0 +1,127 @@
+---
+# Pin sshd to post-quantum key exchange.
+#
+# Default mode: PQ kex first, keep curve25519 as the only classical fallback
+# (drops NIST-curve ECDH and finite-field DH). Safe for any client from the
+# last ~10 years.
+#
+# Strict mode (-e pq_ssh_strict=true): PQ kex ONLY. Any client that can't do
+# mlkem768/sntrup761 (old OpenSSH < 8.5, many phone apps, some Paramiko/Go
+# libraries, older IDE remote plugins) will be refused. Existing sessions are
+# not dropped, but confirm every client you use before enabling this.
+#
+# Dry run first: ./pq-ssh-harden.sh --check --diff
+- name: harden sshd to post-quantum key exchange
+  hosts: servers
+  become: true
+  become_method: sudo
+  gather_facts: false
+
+  vars:
+    pq_ssh_strict: false
+    pq_ssh_dropin: /etc/ssh/sshd_config.d/00-pq-kex.conf
+    pq_ssh_pq_kex:
+      - mlkem768x25519-sha256
+      - sntrup761x25519-sha512
+      - sntrup761x25519-sha512@openssh.com
+    pq_ssh_classical_fallback:
+      - curve25519-sha256
+      - curve25519-sha256@libssh.org
+
+  tasks:
+    - name: kex algorithms supported by this openssh build
+      ansible.builtin.command: ssh -Q kex
+      register: ssh_supported_kex
+      changed_when: false
+      check_mode: false
+
+    - name: build kex list for this host
+      ansible.builtin.set_fact:
+        pq_ssh_host_pq_kex: "{{ pq_ssh_pq_kex | select('in', ssh_supported_kex.stdout_lines) | list }}"
+        pq_ssh_host_kex: >-
+          {{
+            (pq_ssh_pq_kex + ([] if pq_ssh_strict | bool else pq_ssh_classical_fallback))
+            | select('in', ssh_supported_kex.stdout_lines) | list
+          }}
+
+    - name: skip hosts whose openssh has no pq kex
+      ansible.builtin.fail:
+        msg: >-
+          {{ inventory_hostname }}: OpenSSH on this host supports no post-quantum kex.
+          Upgrade the OS before hardening. Leaving sshd untouched.
+      when: pq_ssh_host_pq_kex | length == 0
+
+    # sshd uses the FIRST value it sees for each keyword, and Ubuntu's
+    # sshd_config Includes sshd_config.d/*.conf at the top, so a 00- prefix
+    # wins over other drop-ins and the main file.
+    - name: write pq kex drop-in
+      ansible.builtin.copy:
+        dest: "{{ pq_ssh_dropin }}"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by Ansible (pq-ssh-harden.yml). strict={{ pq_ssh_strict | bool }}
+          KexAlgorithms {{ pq_ssh_host_kex | join(',') }}
+      register: pq_dropin
+
+    - name: validate sshd configuration
+      block:
+        - name: sshd -t
+          ansible.builtin.command: /usr/sbin/sshd -t
+          changed_when: false
+          when: pq_dropin.changed and not ansible_check_mode
+      rescue:
+        - name: remove drop-in after failed validation
+          ansible.builtin.file:
+            path: "{{ pq_ssh_dropin }}"
+            state: absent
+
+        - name: abort this host
+          ansible.builtin.fail:
+            msg: "{{ inventory_hostname }}: sshd -t rejected the new config. Drop-in removed, sshd untouched."
+
+    # Reload/restart keeps existing sessions; works for both the classic
+    # ssh.service and 24.04+'s socket-activated ssh.socket setup.
+    - name: reload sshd
+      ansible.builtin.command: systemctl try-reload-or-restart ssh.service
+      when: pq_dropin.changed and not ansible_check_mode
+
+    - name: read back effective kex
+      ansible.builtin.shell: /usr/sbin/sshd -T | sed -n 's/^kexalgorithms //p'
+      args:
+        executable: /bin/bash
+      register: sshd_kex_after
+      changed_when: false
+      check_mode: false
+
+    - name: fail if another config line overrides the drop-in
+      ansible.builtin.fail:
+        msg: |
+          {{ inventory_hostname }}: sshd is not using the drop-in's KexAlgorithms.
+          Expected: {{ pq_ssh_host_kex | join(',') }}
+          Effective: {{ sshd_kex_after.stdout }}
+          Look for a KexAlgorithms line before the Include in /etc/ssh/sshd_config.
+      when: not ansible_check_mode and (sshd_kex_after.stdout | trim) != (pq_ssh_host_kex | join(','))
+
+    - name: confirm a fresh session from the control node negotiates pq kex
+      ansible.builtin.shell: |
+        ssh -v -o BatchMode=yes -o ConnectTimeout=5 \
+            -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            -i {{ ansible_ssh_private_key_file }} -p {{ ansible_port | default(22) }} \
+            {{ ansible_user }}@{{ ansible_host }} true 2>&1 \
+          | sed -n 's/^debug1: kex: algorithm: //p' | head -1
+      args:
+        executable: /bin/bash
+      register: ssh_kex_used
+      delegate_to: localhost
+      become: false
+      changed_when: false
+      check_mode: false
+
+    - name: report result
+      ansible.builtin.debug:
+        msg: |
+          Host: {{ inventory_hostname }}
+          sshd KexAlgorithms: {{ sshd_kex_after.stdout | trim }}
+          Fresh session negotiated: {{ ssh_kex_used.stdout | trim | default('(connection failed!)', true) }}
